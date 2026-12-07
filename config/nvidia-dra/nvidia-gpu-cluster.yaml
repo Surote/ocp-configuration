@@ -1,0 +1,12 @@
+kind: GPUCluster
+apiVersion: nvidia.com/v1alpha1
+metadata:
+  name: gpu-cluster
+spec:
+  draDriver:
+    computeDomains:
+      enabled: true
+  dcgm:
+    enabled: true
+  dcgmExporter:
+    enabled: true

@@ -12,7 +12,7 @@ spec:
     - name: https
       protocol: HTTPS
       port: 443
-      hostname: "swongpai-maas.apps.rosa.rsaijp2.wcm0.p3.openshiftapps.com"
+      hostname: "swongpai-maas.apps.rosa.rsaijp3.0bqw.p3.openshiftapps.com"
       tls:
         mode: Terminate
         certificateRefs:
