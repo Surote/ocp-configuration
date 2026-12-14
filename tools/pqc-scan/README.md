@@ -1,6 +1,6 @@
 # PQC TLS scan for OpenShift
 
-This tool checks which TLS endpoints in your cluster accept a post-quantum hybrid key exchange (ML-KEM, for example `X25519MLKEM768`). It runs as one Job under the default `restricted-v2` SCC. It needs no privileged access, no `pods/exec`, and no custom image.
+This tool checks which TLS endpoints in your cluster accept a post-quantum hybrid key exchange (ML-KEM, for example `X25519MLKEM768`). The same run checks each endpoint's protocol versions, TLS 1.2 cipher suites, and leaf certificate against the OpenShift Intermediate TLS profile. It runs as one Job under the default `restricted-v2` SCC. It needs no privileged access, no `pods/exec`, and no custom image.
 
 ## Run the scan
 
@@ -28,24 +28,76 @@ oc -n pqc-scan delete job pqc-scan && oc apply -f tools/pqc-scan/
 ## Read the results
 
 ```
-== TLS endpoints (PQC = ML-KEM hybrid key exchange negotiated)
-PQC  TLS      GROUP           TARGET                                SOURCE   NAME
-no   TLSv1.2  x25519          foo.my-app.svc:8443                   service  my-app/foo
-no   TLSv1.3  x25519          bar.my-app.svc:443                    service  my-app/bar
-yes  TLSv1.3  X25519MLKEM768  kubernetes.default.svc:443            api      default/kubernetes
+HARDEN baseline: OpenShift Intermediate (TLS 1.2 or later; TLS 1.2 suites ECDHE with AES-GCM or CHACHA20). This client cannot test SSLv3, 3DES or RC4.
+
+== TLS endpoints (PQC = ML-KEM hybrid key exchange negotiated; HARDEN = checked against the baseline above)
+PQC  TLS      GROUP           HARDEN   TARGET                      SOURCE   NAME                FINDINGS
+no   TLSv1.0  -               FLAG     legacy.my-app.svc:8443      service  my-app/legacy       TLS1.0,cert-unread
+no   TLSv1.2  x25519          FLAG     foo.my-app.svc:8443         service  my-app/foo          CBC(ECDHE-RSA-AES128-SHA)
+no   TLSv1.2  -               unknown  bar.my-app.svc:9443         service  my-app/bar          cert-unread
+yes  TLSv1.3  X25519MLKEM768  ok       kubernetes.default.svc:443  api      default/kubernetes  -
+yes  TLSv1.3  X25519MLKEM768  ok       web.apps.example.com:443    route    my-app/web (edge)   NO-HSTS
 
 == Not scored (TLS negotiation not confirmed)
-TARGET                   SOURCE   NAME            REASON
+TARGET                    SOURCE   NAME            REASON
 metrics.my-app.svc:8080   service  my-app/metrics  TLS handshake failed (invalid TLS response)
 
-SUMMARY: 1 PQC-ready, 2 NOT PQC-ready, 1 not scored, 4 total
+SUMMARY: 2 PQC-ready, 3 NOT PQC-ready, 1 not scored, 6 total; HARDEN: 2 ok, 2 FLAG, 1 unknown
 ```
 
-- `PQC yes` means curl reported a TLS 1.3 connection with one of the offered hybrid groups (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`). The endpoint can still require a client certificate. For example, etcd can negotiate a hybrid group and then reject the request with a `certificate required` alert.
-- `PQC no` means the hybrid-only probe did not negotiate a hybrid group and the default probe reported a TLS connection. `TLS` and `GROUP` show what the default probe negotiated.
-- `Not scored` means neither probe confirmed TLS negotiation. The reason describes what curl observed from the scan pod. For example, NetworkPolicy can cause a timeout and a Service without ready backends can refuse connections.
+### PQC
 
-The scanner probes direct TLS with certificate verification disabled. Its results describe reachability and key exchange from the scan pod.
+- `PQC yes` means curl reported a TLS 1.3 connection with one of the offered hybrid groups (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`). The endpoint can still require a client certificate. For example, etcd can negotiate a hybrid group and then reject the request with a `certificate required` alert.
+- `PQC no` means the hybrid-only probe did not negotiate a hybrid group, and the server answered another probe with a TLS ServerHello. `TLS` and `GROUP` show what the default probe negotiated. `GROUP` is `-` when no handshake completed: a TLS 1.2 server that requires a client certificate, or a TLS 1.0 or 1.1 server that only the legacy probe reached.
+- `Not scored` means no probe received a ServerHello. The reason describes what curl observed from the scan pod. For example, NetworkPolicy can cause a timeout and a Service without ready backends can refuse connections.
+
+### HARDEN
+
+`HARDEN` grades each scored endpoint against the OpenShift Intermediate TLS profile: TLS 1.2 or later, and TLS 1.2 cipher suites limited to ECDHE key exchange with AES-GCM or CHACHA20-POLY1305. `oc explain apiserver.spec.tlsSecurityProfile.intermediate` prints the profile's cipher list.
+
+- `ok` means every check ran and found nothing.
+- `FLAG` means at least one check found a weakness. Each weakness is listed in `FINDINGS`.
+- `unknown` means no check found a weakness, but at least one check could not run.
+
+`HARDEN` is independent of `PQC`. An endpoint can be PQC-ready and still accept CBC suites in TLS 1.2.
+
+Each scored endpoint gets two extra probes. One offers only TLS 1.0 and 1.1. The other offers TLS 1.2 with every suite except ECDHE with AES-GCM or CHACHA20. The certificate check reads the leaf certificate from the probe that completed the handshake.
+
+| Finding | HARDEN | Meaning |
+|---|---|---|
+| `TLS1.0`, `TLS1.1` | FLAG | The server accepts this protocol version. |
+| `CBC(<suite>)` | FLAG | TLS 1.2 accepts an ECDHE suite with CBC encryption. |
+| `RSA-KEX(<suite>)` | FLAG | TLS 1.2 accepts static RSA key exchange, which has no forward secrecy. |
+| `DHE(<suite>)` | FLAG | TLS 1.2 accepts finite-field DHE key exchange. The Intermediate profile lists only ECDHE suites. |
+| `CIPHER(<suite>)` | FLAG | TLS 1.2 accepts another suite outside the profile, such as ARIA or AES-CCM. |
+| `WEAK12(suite hidden)` | FLAG | The server chose a suite outside the profile, but ended the handshake before curl printed it. Usually the server requires a client certificate. |
+| `SHA1-SIG` | FLAG | The leaf certificate is signed with SHA-1. |
+| `RSA<bits>` | FLAG | The leaf certificate has an RSA key shorter than 2048 bits. EC keys are not graded. |
+| `EXPIRED` | FLAG | The leaf certificate has expired. |
+| `EXPIRES-<n>d` | FLAG | Less than 20% of the leaf certificate's lifetime remains, `<n>` whole days. |
+| `cert-unread` | unknown | No handshake completed, so curl returned no certificate. This is usual for TLS 1.2 servers that require a client certificate. |
+| `legacy-untested`, `weak12-untested` | unknown | The probe got neither a ServerHello nor a TLS failure, for example a timeout. |
+| `NO-HSTS` | none | An edge or reencrypt Route answered HTTPS without a `Strict-Transport-Security` header. Informational only. |
+
+The expiry warning uses a fraction of the lifetime, not a fixed number of days. OpenShift issues many platform certificates for 30 days and rotates them automatically, so a fixed 30-day warning would flag all of them.
+
+### Blind spots
+
+- The client cannot offer SSLv3, 3DES, or RC4. A server that accepts only these is not scored, and a server that also accepts them can still show `ok`.
+- The TLS 1.2 probe reports the one suite the server chose. Other weak suites the server accepts are not listed.
+- The legacy probe stops after the ServerHello because the client rejects the SHA-1 handshake signature that TLS 1.0 and 1.1 use. The ServerHello proves that the server accepts the version.
+- Certificates are read without verification. The scan does not check the trust chain, the hostname, or intermediate certificates.
+- For edge and reencrypt Routes, the results describe the ingress router, not the backend.
+
+### Read the summary
+
+`SUMMARY` counts every endpoint once. The PQC counts add up to the total. The `HARDEN` counts cover only scored endpoints, so they add up to PQC-ready plus NOT PQC-ready. To list the flagged rows, filter the log:
+
+```bash
+oc -n pqc-scan logs job/pqc-scan | awk '$4 == "FLAG"'
+```
+
+The scanner probes direct TLS with certificate verification disabled. Its results describe reachability, key exchange, and the TLS settings that the scan pod observed.
 
 ## Scan one host
 
@@ -83,5 +135,5 @@ This command deletes the `pqc-scan` namespace, the ClusterRole, and the ClusterR
 - A server-side dry run of the whole directory requires an existing `pqc-scan` namespace. A dry run of the Namespace object leaves it uncreated.
 - RBAC is cluster-wide `list` on `services`, `nodes`, and `routes`. There are no other permissions.
 - The Job prefers a control-plane node. Cloud firewalls, such as the AWS security groups that OpenShift creates, often admit etcd (2379, 2380) only from control-plane nodes. From a worker, these ports time out and are not scored. Clusters with no control-plane nodes, such as hosted control planes, run the Job on a worker.
-- `test-local.sh` runs the embedded script in the image against local servers with known answers. It needs Podman, Python 3, and host OpenSSL 3.5 or later.
+- `test-local.sh` runs the embedded script in the image against local servers with known answers, one per PQC result and per HARDEN finding. It needs Podman, Python 3, and host OpenSSL 3.5 or later.
 - This tool is based on [openshift/tls-scanner](https://github.com/openshift/tls-scanner). That tool scans pod ports with testssl.sh and needs a privileged SCC, `pods/exec`, and an image that you build yourself.

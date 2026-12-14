@@ -44,38 +44,131 @@ data:
       sed -n 's/^\* SSL connection using //p' | head -1 | awk -F' / ' '{print $1 "\t" $3}'
     }
 
-    # One TSV line in: source, name, host:port. One TSV line out: pqc, tls, group, target, source, name, note.
-    probe() {
-      local src name target out rc hs note
-      IFS=$'\t' read -r src name target <<<"$1"
-      hs=$(curl -skv --tlsv1.3 --curves "$PQC_GROUPS" --connect-timeout 3 -m 6 -o /dev/null "https://$target/" 2>&1 | handshake)
-      if [[ $hs == *MLKEM* ]]; then
-        printf 'yes\t%s\t%s\t%s\t%s\t\n' "$hs" "$target" "$src" "$name"
-        return
-      fi
-      out=$(curl -skv --connect-timeout 3 -m 6 -o /dev/null "https://$target/" 2>&1); rc=$?
-      hs=$(handshake <<<"$out")
-      if [[ -n $hs ]]; then
-        printf 'no\t%s\t%s\t%s\t%s\t\n' "$hs" "$target" "$src" "$name"
-        return
-      fi
-      case "$rc:$out" in
-        6:*) note="DNS lookup failed" ;;
-        7:*"Connection refused"*) note="connection refused" ;;
-        7:*) note="connection failed" ;;
-        28:*) note="timed out before TLS negotiation could be confirmed" ;;
-        *"alert certificate required"*) note="client certificate required" ;;
-        *"Connection reset by peer"*) note="connection reset by peer" ;;
-        35:*"packet length too long"*|35:*"wrong version number"*) note="TLS handshake failed (invalid TLS response)" ;;
-        35:*) note="TLS handshake failed" ;;
-        *) note="curl exit $rc" ;;
-      esac
-      printf -- '-\t-\t-\t%s\t%s\t%s\t%s\n' "$target" "$src" "$name" "$note"
+    # Prints the TLS version from the server's ServerHello, or nothing if none arrived.
+    # curl labels the ServerHello line with its own maximum, so the version comes from the next server record.
+    hello_version() {
+      awk '/\(IN\), TLS handshake, Server hello/ {h = 1; next} h && /\(IN\)/ {v = $2; exit}
+           END {if (h) print (v ? v : "TLSv?")}'
     }
-    export -f probe handshake
+
+    # Prints the curl -v trace for https://<target>/ with extra curl options, then "exit=<curl exit code>".
+    tls_try() {
+      local target=$1; shift
+      curl -skv --connect-timeout 3 -m 6 -o /dev/null "$@" "https://$target/" 2>&1
+      echo "exit=$?"
+    }
+    probe_legacy() { tls_try "$1" --ciphers 'DEFAULT:@SECLEVEL=0' --tlsv1.0 --tls-max 1.1; }
+    probe_weak12() { tls_try "$1" --tlsv1.2 --tls-max 1.2 --ciphers 'ALL:!ECDHE+AESGCM:!ECDHE+CHACHA20:@SECLEVEL=0'; }
+
+    # Each check reads a trace on stdin and prints its finding codes, or nothing when the check passed.
+    # A probe that got no ServerHello passed only if the server answered with a TLS failure (curl exit 35).
+    check_legacy() {
+      local out v; out=$(cat)
+      v=$(hello_version <<<"$out")
+      if [[ -n $v ]]; then echo "TLS${v#TLSv}"   # The client then rejects the SHA-1 handshake signature; the ServerHello is enough.
+      elif [[ ${out##*exit=} != 35 ]]; then echo legacy-untested; fi
+    }
+
+    check_weak12() {
+      local out suite; out=$(cat)
+      suite=$(sed -n 's/^\* SSL connection using [^ ]* \/ \([^ ]*\) .*/\1/p' <<<"$out" | head -1)
+      if [[ -n $suite ]]; then
+        case $suite in
+          DHE-*) echo "DHE($suite)" ;;
+          ECDHE-*GCM*|ECDHE-*CCM*) echo "CIPHER($suite)" ;;
+          ECDHE-*) echo "CBC($suite)" ;;
+          AES*|ARIA*|CAMELLIA*|SEED*|IDEA*|DES*) echo "RSA-KEX($suite)" ;;
+          *) echo "CIPHER($suite)" ;;
+        esac
+      elif [[ $(hello_version <<<"$out") == TLSv1.2 ]]; then echo "WEAK12(suite hidden)"   # e.g. mTLS ends the handshake first
+      elif [[ ${out##*exit=} != 35 ]]; then echo weak12-untested; fi
+    }
+
+    # Reads the leaf certificate lines that curl -v prints after a completed handshake.
+    check_cert() {
+      local out leaf start end now
+      out=$(cat)
+      leaf=$(grep -m1 '^\* *Certificate level 0:' <<<"$out")
+      start=$(sed -n 's/^\* *start date: //p' <<<"$out" | head -1)
+      end=$(sed -n 's/^\* *expire date: //p' <<<"$out" | head -1)
+      if [[ -z $leaf || -z $start || -z $end ]]; then echo cert-unread; return; fi
+      [[ ${leaf,,} == *"signed using "*sha1* ]] && echo SHA1-SIG
+      [[ $leaf =~ "Public key type RSA ("([0-9]+)/ ]] && (( BASH_REMATCH[1] < 2048 )) && echo "RSA${BASH_REMATCH[1]}"
+      start=$(date -d "$start" +%s) end=$(date -d "$end" +%s) now=$(date +%s)
+      # Warn at 20% of lifetime left, not a fixed day count: OpenShift rotates its 30-day certs on its own.
+      if (( end <= now )); then echo EXPIRED
+      elif (( (end - now) * 5 < end - start )); then echo "EXPIRES-$(( (end - now) / 86400 ))d"; fi
+    }
+
+    check_hsts() {
+      local out; out=$(cat)
+      grep -q '^< HTTP/' <<<"$out" && ! grep -qi '^< strict-transport-security:' <<<"$out" && echo NO-HSTS
+    }
+
+    # FLAG on any finding except NO-HSTS; unknown when a check could not run; ok otherwise.
+    harden_of() {
+      local IFS=, f verdict=ok
+      for f in $1; do
+        case $f in
+          NO-HSTS) ;;
+          cert-unread|*-untested) [[ $verdict == ok ]] && verdict=unknown ;;
+          *) verdict=FLAG ;;
+        esac
+      done
+      echo "$verdict"
+    }
+
+    # One TSV line in: source, name, host:port.
+    # One TSV line out: pqc, tls, group, target, source, name, note, harden, findings.
+    probe() {
+      local src name target out rc hs pqc legacy findings note
+      IFS=$'\t' read -r src name target <<<"$1"
+      out=$(tls_try "$target" --tlsv1.3 --curves "$PQC_GROUPS")
+      hs=$(handshake <<<"$out")
+      if [[ $hs == *MLKEM* ]]; then
+        pqc=yes
+      else
+        pqc=no
+        out=$(tls_try "$target"); rc=${out##*exit=}
+        hs=$(handshake <<<"$out")
+        # No completed handshake: a ServerHello still proves TLS, e.g. TLS 1.2 with a required client
+        # certificate, or a TLS 1.0-only server that refuses both probes above.
+        [[ -z $hs ]] && hs=$(hello_version <<<"$out")
+        if [[ -z $hs && $rc == 35 ]]; then
+          legacy=$(probe_legacy "$target")
+          hs=$(hello_version <<<"$legacy")
+        fi
+        [[ -n $hs && $hs != *$'\t'* ]] && hs+=$'\t-'
+      fi
+      if [[ -z $hs ]]; then
+        case "$rc:$out" in
+          6:*) note="DNS lookup failed" ;;
+          7:*"Connection refused"*) note="connection refused" ;;
+          7:*) note="connection failed" ;;
+          28:*) note="timed out before TLS negotiation could be confirmed" ;;
+          *"alert certificate required"*) note="client certificate required" ;;
+          *"Connection reset by peer"*) note="connection reset by peer" ;;
+          35:*"packet length too long"*|35:*"wrong version number"*) note="TLS handshake failed (invalid TLS response)" ;;
+          35:*) note="TLS handshake failed" ;;
+          *) note="curl exit $rc" ;;
+        esac
+        printf -- '-\t-\t-\t%s\t%s\t%s\t%s\t\t\n' "$target" "$src" "$name" "$note"
+        return
+      fi
+      findings=$(
+        { [[ -n $legacy ]] && echo "$legacy" || probe_legacy "$target"; } | check_legacy
+        probe_weak12 "$target" | check_weak12
+        check_cert <<<"$out"
+        [[ $src == route && $name =~ \((edge|reencrypt)\)$ ]] && check_hsts <<<"$out"
+      )
+      findings=$(paste -sd, <<<"$findings")
+      printf '%s\t%s\t%s\t%s\t%s\t\t%s\t%s\n' "$pqc" "$hs" "$target" "$src" "$name" "$(harden_of "$findings")" "${findings:--}"
+    }
+    export -f probe handshake hello_version tls_try probe_legacy probe_weak12 check_legacy check_weak12 check_cert check_hsts harden_of
 
     echo "Client: $(curl --version | head -1)"
     echo "PQC groups offered: $PQC_GROUPS"
+    echo "HARDEN baseline: OpenShift Intermediate (TLS 1.2 or later; TLS 1.2 suites ECDHE with AES-GCM or CHACHA20). This client cannot test SSLv3, 3DES or RC4."
     if (( $# )); then
       targets=$(for t; do printf 'manual\t-\t%s\n' "$t"; done)
     else
@@ -85,9 +178,10 @@ data:
     results=$(tr '\n' '\0' <<<"$targets" | xargs -0 -P "$PARALLEL" -I{} bash -c 'probe "$1"' _ {})
 
     echo
-    echo "== TLS endpoints (PQC = ML-KEM hybrid key exchange negotiated)"
-    { printf 'PQC\tTLS\tGROUP\tTARGET\tSOURCE\tNAME\n'
-      awk -F'\t' '$1 != "-"' <<<"$results" | sort -t$'\t' -k1,1 -k5,5 -k6,6 -k4,4 | cut -f1-6
+    echo "== TLS endpoints (PQC = ML-KEM hybrid key exchange negotiated; HARDEN = checked against the baseline above)"
+    { printf 'PQC\tTLS\tGROUP\tHARDEN\tTARGET\tSOURCE\tNAME\tFINDINGS\n'
+      awk -F'\t' '$1 != "-"' <<<"$results" | sort -t$'\t' -k1,1 -k5,5 -k6,6 -k4,4 |
+        awk -F'\t' -v OFS='\t' '{print $1, $2, $3, $8, $4, $5, $6, $9}'
     } | column -t -s $'\t'
     echo
     echo "== Not scored (TLS negotiation not confirmed)"
@@ -95,4 +189,6 @@ data:
       awk -F'\t' '$1 == "-"' <<<"$results" | sort -t$'\t' -k5,5 -k6,6 -k4,4 | cut -f4-7
     } | column -t -s $'\t'
     echo
-    awk -F'\t' '{c[$1]++} END {printf "SUMMARY: %d PQC-ready, %d NOT PQC-ready, %d not scored, %d total\n", c["yes"], c["no"], c["-"], NR}' <<<"$results"
+    awk -F'\t' '{c[$1]++; h[$8]++}
+      END {printf "SUMMARY: %d PQC-ready, %d NOT PQC-ready, %d not scored, %d total; HARDEN: %d ok, %d FLAG, %d unknown\n",
+        c["yes"], c["no"], c["-"], NR, h["ok"], h["FLAG"], h["unknown"]}' <<<"$results"
