@@ -47,6 +47,7 @@ SUMMARY: 2 PQC-ready, 3 NOT PQC-ready, 1 not scored, 6 total; HARDEN: 2 ok, 2 FL
 
 ### PQC
 
+- A `TLSv1.2` endpoint is never PQC-ready. ML-KEM hybrid key exchange exists only in TLS 1.3, so the hybrid-only probe pins TLS 1.3. To flag TLS 1.2 itself, grade against the Modern profile (TLS 1.3 only) instead of Intermediate.
 - `PQC yes` means curl reported a TLS 1.3 connection with one of the offered hybrid groups (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`). The endpoint can still require a client certificate. For example, etcd can negotiate a hybrid group and then reject the request with a `certificate required` alert.
 - `PQC no` means the hybrid-only probe did not negotiate a hybrid group, and the server answered another probe with a TLS ServerHello. `TLS` and `GROUP` show what the default probe negotiated. `GROUP` is `-` when no handshake completed: a TLS 1.2 server that requires a client certificate, or a TLS 1.0 or 1.1 server that only the legacy probe reached.
 - `Not scored` means no probe received a ServerHello. The reason describes what curl observed from the scan pod. For example, NetworkPolicy can cause a timeout and a Service without ready backends can refuse connections.
