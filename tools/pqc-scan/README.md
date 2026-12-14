@@ -10,12 +10,12 @@ oc -n pqc-scan wait --for=condition=complete job/pqc-scan --timeout=15m
 oc -n pqc-scan logs job/pqc-scan
 ```
 
-The scan finds these endpoints automatically:
+The scan discovers these endpoints automatically.
 
 - The API server (`kubernetes.default.svc:443`).
 - Each node's kubelet (`<InternalIP>:10250`).
-- Each TCP port of each Service, in all namespaces. This includes the `openshift-*` control plane, for example etcd, kube-controller-manager, and monitoring.
-- Each Route that has TLS (`<host>:443`). For edge and reencrypt Routes, this tests the ingress router. For passthrough Routes, it tests the backend.
+- TCP ports of Services other than `ExternalName`, in all namespaces. This includes etcd, kube-controller-manager, and monitoring.
+- TLS Routes on port 443. If `spec.host` is empty, the scan uses the hostnames reported by routers that admitted the Route. For edge and reencrypt Routes, the scan tests the ingress router. For passthrough Routes, it tests the backend.
 
 To run the scan again, delete the Job first. A Job's spec cannot be changed in place.
 
@@ -26,24 +26,24 @@ oc -n pqc-scan delete job pqc-scan && oc apply -f tools/pqc-scan/
 ## Read the results
 
 ```
-== TLS endpoints (PQC = handshake succeeds when only ML-KEM hybrid groups are offered)
+== TLS endpoints (PQC = ML-KEM hybrid key exchange negotiated)
 PQC  TLS      GROUP           TARGET                                SOURCE   NAME
 no   TLSv1.2  x25519          foo.my-app.svc:8443                   service  my-app/foo
 no   TLSv1.3  x25519          bar.my-app.svc:443                    service  my-app/bar
 yes  TLSv1.3  X25519MLKEM768  kubernetes.default.svc:443            api      default/kubernetes
 
-== No TLS handshake (not scored)
-TARGET                                REASON ...
-metrics.my-app.svc:8080               handshake failed (plain TCP/HTTP or client cert required)
+== Not scored (TLS negotiation not confirmed)
+TARGET                   SOURCE   NAME            REASON
+metrics.my-app.svc:8080   service  my-app/metrics  TLS handshake failed (invalid TLS response)
 
-SUMMARY: 1 PQC-ready, 2 NOT PQC-ready, 1 no TLS handshake, 4 total
+SUMMARY: 1 PQC-ready, 2 NOT PQC-ready, 1 not scored, 4 total
 ```
 
-- `PQC yes` means that the endpoint completed a TLS 1.3 handshake when the client offered only ML-KEM hybrid groups (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`). The endpoint is PQC-ready.
-- `PQC no` means that the endpoint refused that handshake. It completed a normal handshake instead. `TLS` and `GROUP` show what the endpoint negotiated with a normal client. A `TLSv1.2` endpoint can never be PQC-ready, because ML-KEM requires TLS 1.3.
-- `No TLS handshake` rows are not scored. The port is plain HTTP or TCP, requires a client certificate (etcd peer ports, for example), is closed, or is blocked by a NetworkPolicy.
+- `PQC yes` means curl reported a TLS 1.3 connection with one of the offered hybrid groups (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`). The endpoint can still require a client certificate. For example, etcd can negotiate a hybrid group and then reject the request with a `certificate required` alert.
+- `PQC no` means the hybrid-only probe did not negotiate a hybrid group and the default probe reported a TLS connection. `TLS` and `GROUP` show what the default probe negotiated.
+- `Not scored` means neither probe confirmed TLS negotiation. The reason describes what curl observed from the scan pod. For example, NetworkPolicy can cause a timeout and a Service without ready backends can refuse connections.
 
-The scanner does not verify certificates. It checks only the key exchange.
+The scanner probes direct TLS with certificate verification disabled. Its results describe reachability and key exchange from the scan pod.
 
 ## Scan one host
 
@@ -73,6 +73,8 @@ This command deletes the `pqc-scan` namespace, the ClusterRole, and the ClusterR
 
 - The image is `quay.io/openshift/origin-cli:5.0`. It is CentOS Stream 10 with `oc`, curl 8.12, and OpenSSL 3.5. The tag is rebuilt often. For repeatable runs, pin a digest. In a disconnected cluster, mirror the image and change `image:` in `06-job.yaml`.
 - Files are numbered so `oc apply -f tools/pqc-scan/` creates the namespace and ServiceAccount before the Job. No ArgoCD Application points here, so pushing changes deploys nothing.
+- A server-side dry run of the whole directory requires an existing `pqc-scan` namespace. A dry run of the Namespace object leaves it uncreated.
 - RBAC is cluster-wide `list` on `services`, `nodes`, and `routes`. There are no other permissions.
+- The Job prefers a control-plane node. Cloud firewalls, such as the AWS security groups that OpenShift creates, often admit etcd (2379, 2380) only from control-plane nodes. From a worker, these ports time out and are not scored. Clusters with no control-plane nodes, such as hosted control planes, run the Job on a worker.
 - `test-local.sh` runs the embedded script in the image against local servers with known answers. It needs Podman, Python 3, and host OpenSSL 3.5 or later.
 - This tool is based on [openshift/tls-scanner](https://github.com/openshift/tls-scanner). That tool scans pod ports with testssl.sh and needs a privileged SCC, `pods/exec`, and an image that you build yourself.

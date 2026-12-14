@@ -10,6 +10,23 @@ spec:
     spec:
       serviceAccountName: pqc-scan
       restartPolicy: Never
+      # Cloud firewalls often admit etcd (2379/2380) and other control-plane host ports only from
+      # control-plane nodes. Prefer one so those ports are scored; fall back to any node (e.g. HCP).
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            preference:
+              matchExpressions:
+              - key: node-role.kubernetes.io/control-plane
+                operator: Exists
+      tolerations:
+      - key: node-role.kubernetes.io/master
+        operator: Exists
+        effect: NoSchedule
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
       securityContext:
         runAsNonRoot: true
         seccompProfile:

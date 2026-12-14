@@ -19,8 +19,24 @@ data:
     {{end}}{{end}}{{end}}' || echo "WARN: cannot list nodes" >&2
       oc get services -A -o go-template='{{range .items}}{{$ns := .metadata.namespace}}{{$n := .metadata.name}}{{if ne .spec.type "ExternalName"}}{{range .spec.ports}}{{if eq .protocol "TCP"}}service{{"\t"}}{{$ns}}/{{$n}}{{"\t"}}{{$n}}.{{$ns}}.svc:{{.port}}
     {{end}}{{end}}{{end}}{{end}}' || echo "WARN: cannot list services" >&2
-      oc get routes -A -o go-template='{{range .items}}{{if .spec.tls}}route{{"\t"}}{{.metadata.namespace}}/{{.metadata.name}} ({{.spec.tls.termination}}){{"\t"}}{{.spec.host}}:443
-    {{end}}{{end}}' || echo "WARN: cannot list routes" >&2
+      oc get routes -A -o go-template='
+    {{- range .items -}}
+      {{- if .spec.tls -}}
+        {{- $name := printf "%s/%s (%s)" .metadata.namespace .metadata.name .spec.tls.termination -}}
+        {{- with .spec.host -}}
+          {{- printf "route\t%s\t%s:443\n" $name . -}}
+        {{- else -}}
+          {{- range .status.ingress -}}
+            {{- $host := .host -}}
+            {{- range .conditions -}}
+              {{- if and $host (eq .type "Admitted") (eq .status "True") -}}
+                {{- printf "route\t%s\t%s:443\n" $name $host -}}
+              {{- end -}}
+            {{- end -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}' || echo "WARN: cannot list routes" >&2
     }
 
     # Prints "TLS-version<TAB>group" from curl -v output, or nothing if no handshake completed.
@@ -30,7 +46,7 @@ data:
 
     # One TSV line in: source, name, host:port. One TSV line out: pqc, tls, group, target, source, name, note.
     probe() {
-      local src name target out rc hs
+      local src name target out rc hs note
       IFS=$'\t' read -r src name target <<<"$1"
       hs=$(curl -skv --tlsv1.3 --curves "$PQC_GROUPS" --connect-timeout 3 -m 6 -o /dev/null "https://$target/" 2>&1 | handshake)
       if [[ $hs == *MLKEM* ]]; then
@@ -43,11 +59,15 @@ data:
         printf 'no\t%s\t%s\t%s\t%s\t\n' "$hs" "$target" "$src" "$name"
         return
       fi
-      case $rc in
-        6) note="DNS lookup failed" ;;
-        7) note="connection refused" ;;
-        28) note="timeout (filtered or slow)" ;;
-        35) note="handshake failed (plain TCP/HTTP or client cert required)" ;;
+      case "$rc:$out" in
+        6:*) note="DNS lookup failed" ;;
+        7:*"Connection refused"*) note="connection refused" ;;
+        7:*) note="connection failed" ;;
+        28:*) note="timed out before TLS negotiation could be confirmed" ;;
+        *"alert certificate required"*) note="client certificate required" ;;
+        *"Connection reset by peer"*) note="connection reset by peer" ;;
+        35:*"packet length too long"*|35:*"wrong version number"*) note="TLS handshake failed (invalid TLS response)" ;;
+        35:*) note="TLS handshake failed" ;;
         *) note="curl exit $rc" ;;
       esac
       printf -- '-\t-\t-\t%s\t%s\t%s\t%s\n' "$target" "$src" "$name" "$note"
@@ -65,14 +85,14 @@ data:
     results=$(tr '\n' '\0' <<<"$targets" | xargs -0 -P "$PARALLEL" -I{} bash -c 'probe "$1"' _ {})
 
     echo
-    echo "== TLS endpoints (PQC = handshake succeeds when only ML-KEM hybrid groups are offered)"
+    echo "== TLS endpoints (PQC = ML-KEM hybrid key exchange negotiated)"
     { printf 'PQC\tTLS\tGROUP\tTARGET\tSOURCE\tNAME\n'
       awk -F'\t' '$1 != "-"' <<<"$results" | sort -t$'\t' -k1,1 -k5,5 -k6,6 -k4,4 | cut -f1-6
     } | column -t -s $'\t'
     echo
-    echo "== No TLS handshake (not scored)"
+    echo "== Not scored (TLS negotiation not confirmed)"
     { printf 'TARGET\tSOURCE\tNAME\tREASON\n'
       awk -F'\t' '$1 == "-"' <<<"$results" | sort -t$'\t' -k5,5 -k6,6 -k4,4 | cut -f4-7
     } | column -t -s $'\t'
     echo
-    awk -F'\t' '{c[$1]++} END {printf "SUMMARY: %d PQC-ready, %d NOT PQC-ready, %d no TLS handshake, %d total\n", c["yes"], c["no"], c["-"], NR}' <<<"$results"
+    awk -F'\t' '{c[$1]++} END {printf "SUMMARY: %d PQC-ready, %d NOT PQC-ready, %d not scored, %d total\n", c["yes"], c["no"], c["-"], NR}' <<<"$results"
