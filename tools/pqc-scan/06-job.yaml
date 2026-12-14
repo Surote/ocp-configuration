@@ -1,0 +1,43 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pqc-scan
+  namespace: pqc-scan
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  template:
+    spec:
+      serviceAccountName: pqc-scan
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: scan
+        # CentOS Stream 10 with curl 8.12 + OpenSSL 3.5 (ML-KEM) and oc. Pin a digest for repeatable runs.
+        image: quay.io/openshift/origin-cli:5.0
+        command: ["bash", "/scan/scan.sh"]
+        env:
+        - name: HOME
+          value: /tmp
+        - name: PARALLEL
+          value: "16"
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            memory: 512Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: scan
+          mountPath: /scan
+      volumes:
+      - name: scan
+        configMap:
+          name: pqc-scan

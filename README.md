@@ -41,6 +41,7 @@ ocp-configuration/
 ├── nncp/                       # NodeNetworkConfigurationPolicy examples (bond, bridge, VLAN)
 ├── operators/                  # OLM operator installs, one directory per operator
 ├── pipelines/build-and-update/ # Tekton pipeline: build image, update kustomization
+├── tools/pqc-scan/             # One-off PQC (ML-KEM) TLS scan Job, applied by hand, not ArgoCD
 └── virtualization/             # KubeVirt VMs, descheduler, MTV OVA NFS, NodeHealthCheck
 ```
 
