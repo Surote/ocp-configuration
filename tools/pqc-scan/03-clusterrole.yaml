@@ -9,3 +9,8 @@ rules:
 - apiGroups: ["route.openshift.io"]
   resources: ["routes"]
   verbs: ["list"]
+# OpenShift admits the Job's fixed non-root UID under nonroot-v2. Other clusters ignore this rule.
+- apiGroups: ["security.openshift.io"]
+  resources: ["securitycontextconstraints"]
+  resourceNames: ["nonroot-v2"]
+  verbs: ["use"]

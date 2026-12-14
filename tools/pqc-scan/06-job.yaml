@@ -27,8 +27,11 @@ spec:
       - key: node-role.kubernetes.io/control-plane
         operator: Exists
         effect: NoSchedule
+      # The image declares no USER, so it would run as root. 1001 is the image's own non-root user.
       securityContext:
         runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 0
         seccompProfile:
           type: RuntimeDefault
       containers:

@@ -51,7 +51,7 @@ sleep 1
 
 h=host.containers.internal
 ports=(18443 18444 18445 18446 18447 18450 18451 18452 18453 18454 18455 18456 18457 18458 18459 18460)
-out=$(podman run --rm -i --arch amd64 --user 54321:0 --cap-drop ALL --security-opt no-new-privileges \
+out=$(podman run --rm -i --arch amd64 --user 1001:0 --cap-drop ALL --security-opt no-new-privileges \
   "$image" bash -s -- "${ports[@]/#/$h:}" cloudflare.com:443 < "$work/scan.sh")
 echo "$out"
 

@@ -1,4 +1,4 @@
-# PQC TLS scan for OpenShift.
+# PQC TLS scan for OpenShift and any Kubernetes. kubectl takes the same arguments as oc.
 #   Run:      oc apply -f deploy.yaml
 #   Wait:     oc -n pqc-scan wait --for=condition=complete job/pqc-scan --timeout=15m
 #   Results:  oc -n pqc-scan logs job/pqc-scan
@@ -26,6 +26,11 @@ rules:
 - apiGroups: ["route.openshift.io"]
   resources: ["routes"]
   verbs: ["list"]
+# OpenShift admits the Job's fixed non-root UID under nonroot-v2. Other clusters ignore this rule.
+- apiGroups: ["security.openshift.io"]
+  resources: ["securitycontextconstraints"]
+  resourceNames: ["nonroot-v2"]
+  verbs: ["use"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -61,6 +66,10 @@ data:
     {{end}}{{end}}{{end}}' || echo "WARN: cannot list nodes" >&2
       oc get services -A -o go-template='{{range .items}}{{$ns := .metadata.namespace}}{{$n := .metadata.name}}{{if ne .spec.type "ExternalName"}}{{range .spec.ports}}{{if eq .protocol "TCP"}}service{{"\t"}}{{$ns}}/{{$n}}{{"\t"}}{{$n}}.{{$ns}}.svc:{{.port}}
     {{end}}{{end}}{{end}}{{end}}' || echo "WARN: cannot list services" >&2
+      if ! oc get --raw /apis/route.openshift.io/v1 >/dev/null 2>&1; then
+        echo "Routes skipped: this cluster does not serve the OpenShift Route API." >&2
+        return
+      fi
       oc get routes -A -o go-template='
     {{- range .items -}}
       {{- if .spec.tls -}}
@@ -173,6 +182,8 @@ data:
         pqc=no
         out=$(tls_try "$target"); rc=${out##*exit=}
         hs=$(handshake <<<"$out")
+        # The hybrid-only probe can fail transiently (timeout) on a flaky endpoint that does negotiate ML-KEM.
+        [[ $hs == *MLKEM* ]] && pqc=yes
         # No completed handshake: a ServerHello still proves TLS, e.g. TLS 1.2 with a required client
         # certificate, or a TLS 1.0-only server that refuses both probes above.
         [[ -z $hs ]] && hs=$(hello_version <<<"$out")
@@ -264,8 +275,11 @@ spec:
       - key: node-role.kubernetes.io/control-plane
         operator: Exists
         effect: NoSchedule
+      # The image declares no USER, so it would run as root. 1001 is the image's own non-root user.
       securityContext:
         runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 0
         seccompProfile:
           type: RuntimeDefault
       containers:

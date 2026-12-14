@@ -19,6 +19,10 @@ data:
     {{end}}{{end}}{{end}}' || echo "WARN: cannot list nodes" >&2
       oc get services -A -o go-template='{{range .items}}{{$ns := .metadata.namespace}}{{$n := .metadata.name}}{{if ne .spec.type "ExternalName"}}{{range .spec.ports}}{{if eq .protocol "TCP"}}service{{"\t"}}{{$ns}}/{{$n}}{{"\t"}}{{$n}}.{{$ns}}.svc:{{.port}}
     {{end}}{{end}}{{end}}{{end}}' || echo "WARN: cannot list services" >&2
+      if ! oc get --raw /apis/route.openshift.io/v1 >/dev/null 2>&1; then
+        echo "Routes skipped: this cluster does not serve the OpenShift Route API." >&2
+        return
+      fi
       oc get routes -A -o go-template='
     {{- range .items -}}
       {{- if .spec.tls -}}
@@ -131,6 +135,8 @@ data:
         pqc=no
         out=$(tls_try "$target"); rc=${out##*exit=}
         hs=$(handshake <<<"$out")
+        # The hybrid-only probe can fail transiently (timeout) on a flaky endpoint that does negotiate ML-KEM.
+        [[ $hs == *MLKEM* ]] && pqc=yes
         # No completed handshake: a ServerHello still proves TLS, e.g. TLS 1.2 with a required client
         # certificate, or a TLS 1.0-only server that refuses both probes above.
         [[ -z $hs ]] && hs=$(hello_version <<<"$out")

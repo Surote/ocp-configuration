@@ -1,6 +1,6 @@
-# PQC TLS scan for OpenShift
+# PQC TLS scan for OpenShift and Kubernetes
 
-This tool checks which TLS endpoints in your cluster accept a post-quantum hybrid key exchange (ML-KEM, for example `X25519MLKEM768`). The same run checks each endpoint's protocol versions, TLS 1.2 cipher suites, and leaf certificate against the OpenShift Intermediate TLS profile. It runs as one Job under the default `restricted-v2` SCC. It needs no privileged access, no `pods/exec`, and no custom image.
+This tool checks which TLS endpoints in your cluster accept a post-quantum hybrid key exchange (ML-KEM, for example `X25519MLKEM768`). The same run checks each endpoint's protocol versions, TLS 1.2 cipher suites, and leaf certificate against the OpenShift Intermediate TLS profile. It runs as one Job on OpenShift or any other Kubernetes cluster, such as GKE. The Job runs as a fixed non-root user, UID 1001. It needs no privileged access, no `pods/exec`, and no custom image.
 
 ## Run the scan
 
@@ -10,14 +10,16 @@ oc -n pqc-scan wait --for=condition=complete job/pqc-scan --timeout=15m
 oc -n pqc-scan logs job/pqc-scan
 ```
 
+On a cluster without `oc`, use `kubectl` with the same arguments.
+
 To copy the tool to another cluster or a workstation as one file, use `all-in-one/deploy.yaml`. It creates the same objects: `oc apply -f all-in-one/deploy.yaml`.
 
 The scan discovers these endpoints automatically.
 
 - The API server (`kubernetes.default.svc:443`).
 - Each node's kubelet (`<InternalIP>:10250`).
-- TCP ports of Services other than `ExternalName`, in all namespaces. This includes etcd, kube-controller-manager, and monitoring.
-- TLS Routes on port 443. If `spec.host` is empty, the scan uses the hostnames reported by routers that admitted the Route. For edge and reencrypt Routes, the scan tests the ingress router. For passthrough Routes, it tests the backend.
+- TCP ports of Services other than `ExternalName`, in all namespaces. On OpenShift, this includes etcd, kube-controller-manager, and monitoring.
+- On OpenShift, TLS Routes on port 443. Other clusters do not serve the Route API, and the log says `Routes skipped`. If `spec.host` is empty, the scan uses the hostnames reported by routers that admitted the Route. For edge and reencrypt Routes, the scan tests the ingress router. For passthrough Routes, it tests the backend.
 
 To run the scan again, delete the Job first. A Job's spec cannot be changed in place.
 
@@ -126,7 +128,7 @@ This command deletes the `pqc-scan` namespace, the ClusterRole, and the ClusterR
 
 ## Notes
 
-- The image is `quay.io/openshift/origin-cli:5.0`. It is CentOS Stream 10 with `oc`, curl 8.12, and OpenSSL 3.5. The tag is rebuilt often. For repeatable runs, pin a digest. In a disconnected cluster, mirror the image and change `image:` in `06-job.yaml`.
+- The image is `quay.io/openshift/origin-cli:5.0`. It is CentOS Stream 10 with `oc`, curl 8.12, and OpenSSL 3.5. It is built for amd64 only, so the Job cannot run on arm64 nodes, such as GKE T2A or C4A. The tag is rebuilt often. For repeatable runs, pin a digest. In a disconnected cluster, mirror the image and change `image:` in `06-job.yaml`.
 - Files are numbered so `oc apply -f tools/pqc-scan/` creates the namespace and ServiceAccount before the Job. No ArgoCD Application points here, so pushing changes deploys nothing.
 - `all-in-one/deploy.yaml` is generated from the numbered files. After you edit them, regenerate it from this directory:
 
@@ -134,7 +136,8 @@ This command deletes the `pqc-scan` namespace, the ClusterRole, and the ClusterR
   { sed -n 1,6p all-in-one/deploy.yaml; for f in 0*.yaml; do [ "$f" = 01-namespace.yaml ] || echo ---; cat "$f"; done; } > all-in-one/deploy.yaml.new && mv all-in-one/deploy.yaml.new all-in-one/deploy.yaml
   ```
 - A server-side dry run of the whole directory requires an existing `pqc-scan` namespace. A dry run of the Namespace object leaves it uncreated.
-- RBAC is cluster-wide `list` on `services`, `nodes`, and `routes`. There are no other permissions.
-- The Job prefers a control-plane node. Cloud firewalls, such as the AWS security groups that OpenShift creates, often admit etcd (2379, 2380) only from control-plane nodes. From a worker, these ports time out and are not scored. Clusters with no control-plane nodes, such as hosted control planes, run the Job on a worker.
+- RBAC is cluster-wide `list` on `services`, `nodes`, and `routes`, and `use` of the `nonroot-v2` SCC. There are no other permissions. Clusters other than OpenShift accept the rules for `routes` and SCCs and ignore them.
+- The image declares no user, so it would run as root. The Job sets `runAsUser: 1001`, the image's own non-root user, so `runAsNonRoot` passes on any cluster. OpenShift's default `restricted-v2` SCC rejects a fixed UID, so the ClusterRole grants `nonroot-v2`. To check which SCC admitted the pod, run `oc -n pqc-scan get pod -l job-name=pqc-scan -o jsonpath='{.items[0].metadata.annotations.openshift\.io/scc}'`.
+- The Job prefers a control-plane node. Cloud firewalls, such as the AWS security groups that OpenShift creates, often admit etcd (2379, 2380) only from control-plane nodes. From a worker, these ports time out and are not scored. Clusters with no control-plane nodes, such as hosted control planes and GKE, run the Job on a worker.
 - `test-local.sh` runs the embedded script in the image against local servers with known answers, one per PQC result and per HARDEN finding. It needs Podman, Python 3, and host OpenSSL 3.5 or later.
 - This tool is based on [openshift/tls-scanner](https://github.com/openshift/tls-scanner). That tool scans pod ports with testssl.sh and needs a privileged SCC, `pods/exec`, and an image that you build yourself.
