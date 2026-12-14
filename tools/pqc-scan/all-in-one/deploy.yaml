@@ -1,0 +1,201 @@
+# PQC TLS scan for OpenShift.
+#   Run:      oc apply -f deploy.yaml
+#   Wait:     oc -n pqc-scan wait --for=condition=complete job/pqc-scan --timeout=15m
+#   Results:  oc -n pqc-scan logs job/pqc-scan
+#   Rerun:    oc -n pqc-scan delete job pqc-scan && oc apply -f deploy.yaml
+#   Cleanup:  oc delete -f deploy.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pqc-scan
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pqc-scan
+  namespace: pqc-scan
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pqc-scan
+rules:
+- apiGroups: [""]
+  resources: ["services", "nodes"]
+  verbs: ["list"]
+- apiGroups: ["route.openshift.io"]
+  resources: ["routes"]
+  verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pqc-scan
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: pqc-scan
+subjects:
+- kind: ServiceAccount
+  name: pqc-scan
+  namespace: pqc-scan
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pqc-scan
+  namespace: pqc-scan
+data:
+  scan.sh: |
+    #!/bin/bash
+    # Usage: scan.sh [host:port ...]
+    # With no arguments, discovers the API server, kubelets, Services and TLS Routes.
+    set -uo pipefail
+    PARALLEL=${PARALLEL:-16}
+    PQC_GROUPS=${PQC_GROUPS:-X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024}
+    export PQC_GROUPS
+
+    discover() {
+      printf 'api\tdefault/kubernetes\tkubernetes.default.svc:443\n'
+      oc get nodes -o go-template='{{range .items}}{{$n := .metadata.name}}{{range .status.addresses}}{{if eq .type "InternalIP"}}kubelet{{"\t"}}{{$n}}{{"\t"}}{{.address}}:10250
+    {{end}}{{end}}{{end}}' || echo "WARN: cannot list nodes" >&2
+      oc get services -A -o go-template='{{range .items}}{{$ns := .metadata.namespace}}{{$n := .metadata.name}}{{if ne .spec.type "ExternalName"}}{{range .spec.ports}}{{if eq .protocol "TCP"}}service{{"\t"}}{{$ns}}/{{$n}}{{"\t"}}{{$n}}.{{$ns}}.svc:{{.port}}
+    {{end}}{{end}}{{end}}{{end}}' || echo "WARN: cannot list services" >&2
+      oc get routes -A -o go-template='
+    {{- range .items -}}
+      {{- if .spec.tls -}}
+        {{- $name := printf "%s/%s (%s)" .metadata.namespace .metadata.name .spec.tls.termination -}}
+        {{- with .spec.host -}}
+          {{- printf "route\t%s\t%s:443\n" $name . -}}
+        {{- else -}}
+          {{- range .status.ingress -}}
+            {{- $host := .host -}}
+            {{- range .conditions -}}
+              {{- if and $host (eq .type "Admitted") (eq .status "True") -}}
+                {{- printf "route\t%s\t%s:443\n" $name $host -}}
+              {{- end -}}
+            {{- end -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}' || echo "WARN: cannot list routes" >&2
+    }
+
+    # Prints "TLS-version<TAB>group" from curl -v output, or nothing if no handshake completed.
+    handshake() {
+      sed -n 's/^\* SSL connection using //p' | head -1 | awk -F' / ' '{print $1 "\t" $3}'
+    }
+
+    # One TSV line in: source, name, host:port. One TSV line out: pqc, tls, group, target, source, name, note.
+    probe() {
+      local src name target out rc hs note
+      IFS=$'\t' read -r src name target <<<"$1"
+      hs=$(curl -skv --tlsv1.3 --curves "$PQC_GROUPS" --connect-timeout 3 -m 6 -o /dev/null "https://$target/" 2>&1 | handshake)
+      if [[ $hs == *MLKEM* ]]; then
+        printf 'yes\t%s\t%s\t%s\t%s\t\n' "$hs" "$target" "$src" "$name"
+        return
+      fi
+      out=$(curl -skv --connect-timeout 3 -m 6 -o /dev/null "https://$target/" 2>&1); rc=$?
+      hs=$(handshake <<<"$out")
+      if [[ -n $hs ]]; then
+        printf 'no\t%s\t%s\t%s\t%s\t\n' "$hs" "$target" "$src" "$name"
+        return
+      fi
+      case "$rc:$out" in
+        6:*) note="DNS lookup failed" ;;
+        7:*"Connection refused"*) note="connection refused" ;;
+        7:*) note="connection failed" ;;
+        28:*) note="timed out before TLS negotiation could be confirmed" ;;
+        *"alert certificate required"*) note="client certificate required" ;;
+        *"Connection reset by peer"*) note="connection reset by peer" ;;
+        35:*"packet length too long"*|35:*"wrong version number"*) note="TLS handshake failed (invalid TLS response)" ;;
+        35:*) note="TLS handshake failed" ;;
+        *) note="curl exit $rc" ;;
+      esac
+      printf -- '-\t-\t-\t%s\t%s\t%s\t%s\n' "$target" "$src" "$name" "$note"
+    }
+    export -f probe handshake
+
+    echo "Client: $(curl --version | head -1)"
+    echo "PQC groups offered: $PQC_GROUPS"
+    if (( $# )); then
+      targets=$(for t; do printf 'manual\t-\t%s\n' "$t"; done)
+    else
+      targets=$(discover | awk -F'\t' 'NF==3 && !seen[$3]++')
+    fi
+    echo "Scanning $(grep -c . <<<"$targets") endpoints with $PARALLEL parallel probes..."
+    results=$(tr '\n' '\0' <<<"$targets" | xargs -0 -P "$PARALLEL" -I{} bash -c 'probe "$1"' _ {})
+
+    echo
+    echo "== TLS endpoints (PQC = ML-KEM hybrid key exchange negotiated)"
+    { printf 'PQC\tTLS\tGROUP\tTARGET\tSOURCE\tNAME\n'
+      awk -F'\t' '$1 != "-"' <<<"$results" | sort -t$'\t' -k1,1 -k5,5 -k6,6 -k4,4 | cut -f1-6
+    } | column -t -s $'\t'
+    echo
+    echo "== Not scored (TLS negotiation not confirmed)"
+    { printf 'TARGET\tSOURCE\tNAME\tREASON\n'
+      awk -F'\t' '$1 == "-"' <<<"$results" | sort -t$'\t' -k5,5 -k6,6 -k4,4 | cut -f4-7
+    } | column -t -s $'\t'
+    echo
+    awk -F'\t' '{c[$1]++} END {printf "SUMMARY: %d PQC-ready, %d NOT PQC-ready, %d not scored, %d total\n", c["yes"], c["no"], c["-"], NR}' <<<"$results"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pqc-scan
+  namespace: pqc-scan
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  template:
+    spec:
+      serviceAccountName: pqc-scan
+      restartPolicy: Never
+      # Cloud firewalls often admit etcd (2379/2380) and other control-plane host ports only from
+      # control-plane nodes. Prefer one so those ports are scored; fall back to any node (e.g. HCP).
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            preference:
+              matchExpressions:
+              - key: node-role.kubernetes.io/control-plane
+                operator: Exists
+      tolerations:
+      - key: node-role.kubernetes.io/master
+        operator: Exists
+        effect: NoSchedule
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: scan
+        # CentOS Stream 10 with curl 8.12 + OpenSSL 3.5 (ML-KEM) and oc. Pin a digest for repeatable runs.
+        image: quay.io/openshift/origin-cli:5.0
+        command: ["bash", "/scan/scan.sh"]
+        env:
+        - name: HOME
+          value: /tmp
+        - name: PARALLEL
+          value: "16"
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            memory: 512Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: scan
+          mountPath: /scan
+      volumes:
+      - name: scan
+        configMap:
+          name: pqc-scan

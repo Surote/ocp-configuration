@@ -10,6 +10,8 @@ oc -n pqc-scan wait --for=condition=complete job/pqc-scan --timeout=15m
 oc -n pqc-scan logs job/pqc-scan
 ```
 
+To copy the tool to another cluster or a workstation as one file, use `all-in-one/deploy.yaml`. It creates the same objects: `oc apply -f all-in-one/deploy.yaml`.
+
 The scan discovers these endpoints automatically.
 
 - The API server (`kubernetes.default.svc:443`).
@@ -73,6 +75,11 @@ This command deletes the `pqc-scan` namespace, the ClusterRole, and the ClusterR
 
 - The image is `quay.io/openshift/origin-cli:5.0`. It is CentOS Stream 10 with `oc`, curl 8.12, and OpenSSL 3.5. The tag is rebuilt often. For repeatable runs, pin a digest. In a disconnected cluster, mirror the image and change `image:` in `06-job.yaml`.
 - Files are numbered so `oc apply -f tools/pqc-scan/` creates the namespace and ServiceAccount before the Job. No ArgoCD Application points here, so pushing changes deploys nothing.
+- `all-in-one/deploy.yaml` is generated from the numbered files. After you edit them, regenerate it from this directory:
+
+  ```bash
+  { sed -n 1,6p all-in-one/deploy.yaml; for f in 0*.yaml; do [ "$f" = 01-namespace.yaml ] || echo ---; cat "$f"; done; } > all-in-one/deploy.yaml.new && mv all-in-one/deploy.yaml.new all-in-one/deploy.yaml
+  ```
 - A server-side dry run of the whole directory requires an existing `pqc-scan` namespace. A dry run of the Namespace object leaves it uncreated.
 - RBAC is cluster-wide `list` on `services`, `nodes`, and `routes`. There are no other permissions.
 - The Job prefers a control-plane node. Cloud firewalls, such as the AWS security groups that OpenShift creates, often admit etcd (2379, 2380) only from control-plane nodes. From a worker, these ports time out and are not scored. Clusters with no control-plane nodes, such as hosted control planes, run the Job on a worker.
