@@ -58,3 +58,4 @@ The LokiStack sets `storage.tls.caName: openshift-service-ca.crt`. OpenShift cre
 oc get secret loki-s3 -n openshift-logging
 oc get lokistack lokistack -n openshift-logging -o jsonpath='{.status.conditions}' | jq
 ```
+

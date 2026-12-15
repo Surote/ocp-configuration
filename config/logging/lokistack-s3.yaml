@@ -26,6 +26,6 @@ spec:
       type: s3
     tls:
       caName: openshift-service-ca.crt
-  storageClassName: ocs-external-storagecluster-ceph-rbd
+  storageClassName: gp3-csi
   tenants:
     mode: openshift-logging
