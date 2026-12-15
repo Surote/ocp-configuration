@@ -1,0 +1,31 @@
+apiVersion: loki.grafana.com/v1
+kind: LokiStack
+metadata:
+  name: lokistack
+  namespace: openshift-logging
+spec:
+  hashRing:
+    type: memberlist
+  limits:
+    global:
+      ingestion:
+        ingestionBurstSize: 240
+        ingestionRate: 120
+      queries:
+        queryTimeout: 3m
+      retention:
+        days: 1
+  managementState: Managed
+  size: 1x.pico
+  storage:
+    schemas:
+      - effectiveDate: '2025-10-11'
+        version: v13
+    secret:
+      name: loki-s3
+      type: s3
+    tls:
+      caName: openshift-service-ca.crt
+  storageClassName: ocs-external-storagecluster-ceph-rbd
+  tenants:
+    mode: openshift-logging
